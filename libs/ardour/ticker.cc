@@ -30,6 +30,7 @@
 #include "ardour/audioengine.h"
 #include "ardour/debug.h"
 #include "ardour/lmath.h"
+#include "ardour/location.h"
 #include "ardour/midi_buffer.h"
 #include "ardour/midi_port.h"
 #include "ardour/session.h"
@@ -84,7 +85,19 @@ MidiClockTicker::tick (samplepos_t start_sample, samplepos_t end_sample, pframes
 	/* silence buffer */
 	_midi_port->cycle_start (n_samples);
 
-	double speed = (end_sample - start_sample) / (double)n_samples;
+	/* Detect loop wrap: when looping, end_sample can be less than start_sample */
+	Location* loop = _session.locations()->auto_loop_location();
+	bool is_loop_wrap = loop && loop->is_auto_loop() && end_sample < start_sample;
+
+	/* Calculate speed, accounting for loop wrap */
+	double speed;
+	if (is_loop_wrap) {
+		samplecnt_t loop_end_length = loop->end_sample() - start_sample;
+		samplecnt_t loop_start_length = end_sample - loop->start_sample();
+		speed = (loop_end_length + loop_start_length) / (double)n_samples;
+	} else {
+		speed = (end_sample - start_sample) / (double)n_samples;
+	}
 
 	if (!Config->get_send_midi_clock () /*|| !TransportMasterManager::instance().current()*/) {
 		if (_rolling) {
@@ -157,12 +170,23 @@ MidiClockTicker::tick (samplepos_t start_sample, samplepos_t end_sample, pframes
 
 	/* test for discontinuity */
 	if (start_sample != _transport_pos) {
-		if (_rolling) {
-			DEBUG_TRACE (DEBUG::MidiClock, string_compose ("Discontinuty start_sample: %1 ticker-pos: %2\n", start_sample, _transport_pos));
-			send_stop_event (0, n_samples);
+		/* Check if this is an expected loop wrap rather than a real discontinuity */
+		bool expected_loop_wrap = is_loop_wrap && 
+		                          _rolling &&
+		                          _transport_pos >= loop->start_sample() && 
+		                          _transport_pos <= loop->end_sample();
+		
+		if (!expected_loop_wrap) {
+			/* This is a real discontinuity - stop and reset */
+			if (_rolling) {
+				DEBUG_TRACE (DEBUG::MidiClock, string_compose ("Discontinuity start_sample: %1 ticker-pos: %2\n", start_sample, _transport_pos));
+				send_stop_event (0, n_samples);
+			}
+			reset();
+		} else {
+			/* Expected loop wrap - just adjust transport position */
+			DEBUG_TRACE (DEBUG::MidiClock, string_compose ("Loop wrap from %1 to %2\n", _transport_pos, start_sample));
 		}
-		_rolling       = false;
-		_transport_pos = -1;
 	}
 
 	if (!_rolling) {
@@ -197,18 +221,50 @@ MidiClockTicker::tick (samplepos_t start_sample, samplepos_t end_sample, pframes
 
 	assert (_rolling);
 
-	while (_next_tick >= start_sample && _next_tick < end_sample) {
-		DEBUG_TRACE (DEBUG::MidiClock, string_compose ("Tick @ %1 cycle: %2 .. %3 nsamples: %4, ticker-pos: %5\n",
-		                                               _next_tick, start_sample, end_sample, n_samples, _transport_pos));
-		send_midi_clock_event (_next_tick - start_sample, n_samples);
+	/* Generate MIDI clock ticks for this cycle
+	 * During loop wrap, we need to handle ticks in both ranges:
+	 * - From start_sample to loop end
+	 * - From loop start to end_sample
+	 */
+	while ((_next_tick >= start_sample && _next_tick < end_sample) ||
+	       (is_loop_wrap && (_next_tick >= start_sample || _next_tick < end_sample))) {
+		
+		pframes_t offset;
+		if (is_loop_wrap && _next_tick < start_sample) {
+			/* Tick is in the wrapped portion (after loop start) */
+			offset = (_next_tick - loop->start_sample()) + (loop->end_sample() - start_sample);
+		} else {
+			offset = _next_tick - start_sample;
+		}
+		
+		DEBUG_TRACE (DEBUG::MidiClock, string_compose ("Tick @ %1 cycle: %2 .. %3 nsamples: %4, ticker-pos: %5, offset: %6\n",
+		                                               _next_tick, start_sample, end_sample, n_samples, _transport_pos, offset));
+		
+		send_midi_clock_event (offset, n_samples);
+		
 		if (++_clock_cnt == 6) {
 			_clock_cnt = 0;
 			++_beat_pos;
 		}
-		_next_tick += one_ppqn_in_samples (llrint (_next_tick));
+		
+		/* Calculate position for next tick before wrapping */
+		samplepos_t current_tick_pos = _next_tick;
+		_next_tick += one_ppqn_in_samples (llrint (current_tick_pos));
+		
+		/* Handle loop wrap for _next_tick */
+		if (is_loop_wrap && _next_tick >= loop->end_sample()) {
+			samplecnt_t overshoot = _next_tick - loop->end_sample();
+			_next_tick = loop->start_sample() + overshoot;
+			DEBUG_TRACE (DEBUG::MidiClock, string_compose ("Wrapped _next_tick to %1\n", _next_tick));
+		}
 	}
 
-	_transport_pos = end_sample;
+	/* Update transport position, accounting for loop wrap */
+	if (is_loop_wrap) {
+		_transport_pos = loop->start_sample() + (end_sample - loop->start_sample());
+	} else {
+		_transport_pos = end_sample;
+	}
 
 out:
 	_midi_port->cycle_end (n_samples);
