@@ -1,0 +1,91 @@
+# Dockerfile for building Ardour for Raspberry Pi 5 (aarch64)
+FROM debian:bookworm
+
+# Install cross-compilation toolchain and dependencies
+RUN apt-get update && apt-get install -y \
+    # Cross-compilation tools
+    crossbuild-essential-arm64 \
+    gcc-aarch64-linux-gnu \
+    g++-aarch64-linux-gnu \
+    # Build tools
+    python3 \
+    python3-dev \
+    git \
+    pkg-config \
+    make \
+    automake \
+    autoconf \
+    libtool \
+    intltool \
+    gettext \
+    # Ardour build dependencies (arm64 versions)
+    libasound2-dev:arm64 \
+    libcurl4-gnutls-dev:arm64 \
+    libarchive-dev:arm64 \
+    liblo-dev:arm64 \
+    libtag1-dev:arm64 \
+    vamp-plugin-sdk:arm64 \
+    librubberband-dev:arm64 \
+    libfftw3-dev:arm64 \
+    libaubio-dev:arm64 \
+    libxml2-dev:arm64 \
+    libboost-dev:arm64 \
+    liblrdf0-dev:arm64 \
+    libsamplerate0-dev:arm64 \
+    libsndfile1-dev:arm64 \
+    libsigc++-2.0-dev:arm64 \
+    libglibmm-2.4-dev:arm64 \
+    libpangomm-1.4-dev:arm64 \
+    libgtkmm-2.4-dev:arm64 \
+    libgtk2.0-dev:arm64 \
+    libsuil-dev:arm64 \
+    liblilv-dev:arm64 \
+    libsratom-dev:arm64 \
+    libsord-dev:arm64 \
+    libserd-dev:arm64 \
+    lv2-dev:arm64 \
+    libjack-jackd2-dev:arm64 \
+    libpulse-dev:arm64 \
+    # Additional utilities
+    wget \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Enable arm64 architecture
+RUN dpkg --add-architecture arm64
+
+# Set up environment for cross-compilation
+ENV CROSS_COMPILE=aarch64-linux-gnu-
+ENV CC=aarch64-linux-gnu-gcc
+ENV CXX=aarch64-linux-gnu-g++
+ENV AR=aarch64-linux-gnu-ar
+ENV AS=aarch64-linux-gnu-as
+ENV LD=aarch64-linux-gnu-ld
+ENV STRIP=aarch64-linux-gnu-strip
+ENV PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig
+ENV PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig
+
+WORKDIR /ardour
+
+# Entry point for building
+COPY . .
+
+# Build script
+RUN echo '#!/bin/bash\n\
+set -e\n\
+echo "Building Ardour for Raspberry Pi 5 (aarch64)..."\n\
+python3 waf configure \\\n\
+    --dist-target=aarch64 \\\n\
+    --no-phone-home \\\n\
+    --optimize \\\n\
+    --prefix=/opt/ardour \\\n\
+    --freedesktop \\\n\
+    --with-backends=alsa,pulseaudio,jack \\\n\
+    --cxx11 \\\n\
+    CC=$CC CXX=$CXX AR=$AR\n\
+python3 waf build -j$(nproc)\n\
+python3 waf install --destdir=/ardour/build/install\n\
+echo "Build complete! Output in /ardour/build/install"\n\
+' > /usr/local/bin/build-ardour.sh && chmod +x /usr/local/bin/build-ardour.sh
+
+CMD ["/usr/local/bin/build-ardour.sh"]
